@@ -47,6 +47,7 @@ All notable changes to this project will be documented in this file.
 - Set mode 440 on `/etc/sudoers.d/hestiaweb` when upgrading. The 1.9.0 upgrade could leave it at 0644, so `visudo -c` reported bad permissions
 - Log the missing names in the activity log. The HTTP auth user, the removed backup host and the domains restored with restic were left blank, changing DNSSEC was logged as a new SOA expiration date, and a full restic restore was logged as a restored mail domain
 - Restore mail domains with a Let's Encrypt certificate from restic backups. A link in their configuration made the restore of the domain, or of the whole user, fail. The CA certificate is now restored too, so mail clients and webmail can verify the certificate again, and Dovecot is reloaded to use it #6242
+- Stop a user backup and email the administrator when the archive of a web domain, mail domain, database or user directory can't be written completely. Such a backup was logged as successful, and older complete backups were deleted
 
 ## [1.10.11] - Service Release
 

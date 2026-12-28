@@ -136,6 +136,46 @@ get_user_disk_usage() {
 	echo ${u_usage}
 }
 
+# Stop the backup before older backups are rotated, and notify the admin
+# Usage: stop_backup MESSAGE DETAILS
+stop_backup() {
+	rm -rf $tmpdir
+	# Deleting task from queue
+	sed -i "/v-backup-user $user /d" $HESTIA/data/queue/backup.pipe
+	# On a busy site, harmless warnings of tar would hide the cause
+	local harmless='file changed as we read it|File removed before we read it|File shrank by .*; padding with zeros|socket ignored'
+	printf '%s\n\n%s\n' "$1" "$(echo "$2" | grep -vE ": ($harmless)$" | head -n 20)" | $SENDMAIL -s "$subj" "$email" "yes"
+	check_result "$E_BACKUP" "$1"
+}
+
+# Pack files of the current directory into ARCHIVE.gz or ARCHIVE.zst
+# Usage: pack_files NAME ARCHIVE TAR_ARGUMENTS...
+pack_files() {
+	local name="$1" archive="$2.gz" errors failed=''
+	local compress=(gzip -"$BACKUP_GZIP" -)
+	if [ "$BACKUP_MODE" = 'zstd' ]; then
+		archive="$2.zst"
+		compress=(pzstd -"$BACKUP_GZIP" -)
+	fi
+	shift 2
+
+	errors=$(
+		{
+			tar -cpf- "$@" | "${compress[@]}" > "$archive"
+			status=("${PIPESTATUS[@]}")
+		} 2>&1
+		# tar returns 1 if a file changed while it was read, which is normal on
+		# a live site. pipefail could not tell this from an error of gzip.
+		[ "${status[0]}" -le 1 ] && [ "${status[1]}" -eq 0 ]
+	) || failed='yes'
+	if [ -n "$errors" ]; then
+		echo "$errors"
+	fi
+	if [ -n "$failed" ]; then
+		stop_backup "Can't create the backup archive of $name" "$errors"
+	fi
+}
+
 #----------------------------------------------------------#
 #                    Verifications                         #
 #----------------------------------------------------------#
@@ -372,7 +412,7 @@ if [ -n "$WEB_SYSTEM" ] && [ "$WEB" != '*' ]; then
 		if ! cd_user_dir "$user" "web/$domain"; then
 			echo "$(date "+%F %T") skipping data of $domain: $cd_user_dir_error" \
 				| tee -a $BACKUP/$user.log
-			empty_dir=$(mktemp -p $BACKUP_TEMP -d)
+			empty_dir=$(mktemp -p $tmpdir -d)
 			cd "$empty_dir"
 		fi
 
@@ -403,11 +443,7 @@ if [ -n "$WEB_SYSTEM" ] && [ "$WEB" != '*' ]; then
 		set +f
 
 		# Backup files
-		if [ "$BACKUP_MODE" = 'zstd' ]; then
-			tar "${fargs[@]}" -cpf- -- . | pzstd -"$BACKUP_GZIP" - > $tmpdir/web/$domain/domain_data.tar.zst
-		else
-			tar "${fargs[@]}" -cpf- -- . | gzip -"$BACKUP_GZIP" - > $tmpdir/web/$domain/domain_data.tar.gz
-		fi
+		pack_files "web domain $domain" "$tmpdir/web/$domain/domain_data.tar" "${fargs[@]}" -- .
 		if [ -n "$empty_dir" ]; then
 			cd "$tmpdir"
 			rmdir "$empty_dir"
@@ -540,11 +576,7 @@ if [ -n "$MAIL_SYSTEM" ] && [ "$MAIL" != '*' ]; then
 		done
 		# Compress archive
 		if [ ${#accounts[@]} -gt 0 ]; then
-			if [ "$BACKUP_MODE" = 'zstd' ]; then
-				tar -cpf- -- "${accounts[@]}" | pzstd -"$BACKUP_GZIP" - > $tmpdir/mail/$domain/accounts.tar.zst
-			else
-				tar -cpf- -- "${accounts[@]}" | gzip -"$BACKUP_GZIP" - > $tmpdir/mail/$domain/accounts.tar.gz
-			fi
+			pack_files "mail domain $domain" "$tmpdir/mail/$domain/accounts.tar" -- "${accounts[@]}"
 		fi
 	done
 
@@ -618,10 +650,12 @@ if [ -n "$DB_SYSTEM" ] && [ "$DB" != '*' ]; then
 
 			# Compress dump
 			if [ "$BACKUP_MODE" = 'zstd' ]; then
-				pzstd -$BACKUP_GZIP $dump
-				rm $dump
+				errors=$(pzstd -$BACKUP_GZIP $dump 2>&1) && rm $dump
 			else
-				gzip -$BACKUP_GZIP $dump
+				errors=$(gzip -$BACKUP_GZIP $dump 2>&1)
+			fi
+			if [ "$?" -ne 0 ]; then
+				stop_backup "Can't compress the dump of database $database" "$errors"
 			fi
 		fi
 	done
@@ -697,12 +731,13 @@ if [ "$USER" != '*' ]; then
 
 			check_backup_conditions
 
-			# Backup files and dirs
-			if [ "$BACKUP_MODE" = 'zstd' ]; then
-				tar --anchored -cpf- "${fargs[@]}" -- "$udir" | pzstd -"$BACKUP_GZIP" - > $tmpdir/user_dir/$udir.tar.zst
-			else
-				tar --anchored -cpf- "${fargs[@]}" -- "$udir" | gzip -"$BACKUP_GZIP" - > $tmpdir/user_dir/$udir.tar.gz
+			# The user may have deleted it since it was listed
+			if [ ! -e "$udir" ] && [ ! -L "$udir" ]; then
+				continue
 			fi
+
+			# Backup files and dirs
+			pack_files "user directory $udir" "$tmpdir/user_dir/$udir.tar" --anchored "${fargs[@]}" -- "$udir"
 
 		fi
 	done
